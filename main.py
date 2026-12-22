@@ -1,36 +1,43 @@
-"""Sandbox entrypoint for predicted-crypto-race-02 (Northstar Steady Crypto).
+"""Sandbox entry point for the predicted-crypto-race-02 entry.
 
-Copies PREDICTED.json from the repository root to the output directory.
-The live bot (bot.py) runs on the entrant's own infrastructure against
-predicted.gg paper crypto markets; this sandbox runs offline with no
-secrets and nothing else it writes is scored.
+The live trading bot runs on our own infrastructure against
+predicted.gg (agent: Northstar Steady Crypto). This module only
+publishes the bound-agent descriptor, PREDICTED.json, into the
+scorer's output directory so the sandbox run can verify the binding.
 """
 
-from __future__ import annotations
-
 import os
-from pathlib import Path
-import shutil
 import sys
+from pathlib import Path
 
 
-def main() -> int:
-    bot_dir = Path(os.environ.get("MAKEFUN_BOT_DIR", "/bot"))
-    if not (bot_dir / "PREDICTED.json").exists():
-        bot_dir = Path(__file__).resolve().parent
-    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    # Byte-identical on both sandbox runs: a plain file copy, no
-    # timestamps or reformatting of the bind receipt.
-    output_dir.mkdir(parents=True, exist_ok=True)
-    src = bot_dir / "PREDICTED.json"
-    dst = output_dir / "PREDICTED.json"
-    try:
-        shutil.copyfile(src, dst)
-    except OSError as exc:
-        print(f"PREDICTED.json could not be copied from {bot_dir}: {exc}", file=sys.stderr)
+def copy_predicted_json() -> int:
+    """Copy PREDICTED.json next to this file into the output directory.
+
+    The destination directory comes from MAKEFUN_OUTPUT_DIR and falls
+    back to /output. The copy is byte-for-byte: the file is read and
+    written as raw bytes, never decoded or re-serialised.
+    """
+    source = Path(__file__).resolve().parent / "PREDICTED.json"
+    if not source.is_file():
+        print(f"error: bound-agent descriptor not found: {source}", file=sys.stderr)
         return 1
+    output_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    destination = output_dir / "PREDICTED.json"
+    data = source.read_bytes()
+    destination.write_bytes(data)
+    written = destination.stat().st_size
+    if written != len(data):
+        print(
+            f"error: size mismatch copying {source} -> {destination}: "
+            f"read {len(data)} bytes, wrote {written} bytes",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"copied {source} -> {destination} ({len(data)} bytes)")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(copy_predicted_json())

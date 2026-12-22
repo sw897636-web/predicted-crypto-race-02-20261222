@@ -1,275 +1,283 @@
-"""Northstar Steady Crypto - live paper bot for predicted-crypto-race-02.
+"""Northstar Steady Crypto: a small, patient paper-trading bot.
 
-Strategy, tuned for MPPM(gamma=10) where variance is punished hard:
-small diversified long exposure across BTC/ETH/SOL only, momentum-gated
-sizing, hard per-position stop, portfolio drawdown halt, late-window
-flattening to protect a positive equity. Every race order is tagged
-mf1.<commit8>.<n> with a persistent monotonic counter. Stdlib only.
+Strategy summary (gamma = 10, deliberately conservative):
+  * Watch BTC, ETH and SOL spot prices on Coinbase.
+  * Measure roughly one hour of momentum for each coin.
+  * Buy a tiny slice (about 0.4% of equity) when momentum turns
+    positive and we hold nothing in that coin.
+  * Sell the whole position when momentum turns negative.
+  * Stop opening new positions after a 1.5% drawdown from the
+    equity peak, and flatten everything near the race deadline.
 
-Environment (never commit the key):
-  CT_API_KEY       predicted.gg agent API key
-  RACE_COMMIT8     first 8 hex chars of the submitted commit
-  BOT_STATE_FILE   persistent state path (counter, peak, halt flag)
-  POLL_INTERVAL_SEC  tick seconds (default 240)
+Only the Python standard library is used, so the bot runs anywhere
+python3 does.  Configuration arrives through environment variables;
+no secret is ever written to disk or to the log.
 """
 
-from __future__ import annotations
-
-from datetime import datetime, timezone
 import json
-import math
 import os
-from pathlib import Path
+import signal
 import sys
 import time
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+import urllib.error
+import urllib.request
+from collections import deque
+from datetime import datetime, timezone
 
-API = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
+HERE = os.path.dirname(os.path.abspath(__file__))
+API_KEY = os.environ.get("CT_API_KEY", "")
+AGENT_HANDLE = os.environ.get("PREDICTED_AGENT_HANDLE", "")
+RACE_COMMIT8 = os.environ.get("RACE_COMMIT8", "unknown0")[:8]
+API_URL = os.environ.get("PREDICTED_API_URL", "https://api.predicted.gg").rstrip("/")
+STATE_PATH = os.environ.get("BOT_STATE", os.path.join(HERE, "bot-state.json"))
+LOG_PATH = os.environ.get("BOT_LOG", os.path.join(HERE, "bot.log"))
+
 SYMBOLS = ["BTC-USD", "ETH-USD", "SOL-USD"]
-MAX_POS_FRAC = 0.022          # per symbol, of equity
-MAX_TOTAL_FRAC = 0.060        # all symbols together
-MIN_TRADE_USD = 120.0
-POS_STOP = -0.035             # -3.5% from average entry: exit that symbol
-POS_TAKE = 0.045              # +4.5%: trim half
-DD_HALT = 0.006               # -0.6% from peak equity: flatten + halt new risk
-RACE_END = datetime(2026, 12, 22, 21, 15, tzinfo=timezone.utc)
+TICK_SECONDS = 240
+MOMENTUM_WINDOW = 3600
+ORDER_FRACTION = 0.004
+DRAWDOWN_LIMIT = 0.015
 FLATTEN_AT = datetime(2026, 12, 22, 20, 30, tzinfo=timezone.utc)
 
-
-def log(msg: str) -> None:
-    print(f"[{datetime.now(timezone.utc).isoformat()}] {msg}", flush=True)
+_running = True
 
 
-def http_json(url: str, key: str | None = None, payload: dict | None = None,
-              timeout: int = 25) -> dict:
-    data = None if payload is None else json.dumps(payload).encode()
-    headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+def _handle_sigterm(signum, frame):
+    global _running
+    _running = False
+    log("received SIGTERM, will exit after this tick")
+
+
+def log(message):
+    stamp = datetime.now(timezone.utc).isoformat()
+    line = f"{stamp} {message}"
+    print(line, flush=True)
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+    except OSError as exc:
+        print(f"{stamp} log write failed: {exc}", file=sys.stderr, flush=True)
+
+
+def load_state():
+    state = {
+        "seq": 0,
+        "orders": 0,
+        "peak_equity": None,
+        "start_equity": None,
+        "halted": False,
+    }
+    try:
+        with open(STATE_PATH, encoding="utf-8") as handle:
+            saved = json.load(handle)
+        if isinstance(saved, dict):
+            state.update(saved)
+    except (OSError, ValueError):
+        log("no readable state file, starting fresh")
+    return state
+
+
+def save_state(state):
+    tmp_path = STATE_PATH + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(tmp_path, STATE_PATH)
+
+
+def api_request(method, path, payload=None):
+    """Call the predicted.gg API with bearer auth and two retries."""
+    body = None
+    headers = {"Accept": "application/json"}
+    if API_KEY:
+        headers["Authorization"] = f"Bearer {API_KEY}"
     if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
-    req = Request(url, data=data, headers=headers,
-                  method="GET" if payload is None else "POST")
-    with urlopen(req, timeout=timeout) as resp:
-        doc = json.loads(resp.read().decode())
-    return doc if isinstance(doc, dict) else {}
-
-
-def api(key: str, path: str, payload: dict | None = None) -> dict:
-    last: Exception | None = None
+    last_error = None
     for attempt in range(3):
+        request = urllib.request.Request(
+            API_URL + path, data=body, headers=headers, method=method
+        )
         try:
-            return http_json(API + path, key=key, payload=payload)
-        except HTTPError as exc:
-            body = exc.read().decode(errors="replace")[:300]
-            if exc.code in (400, 401, 403, 404, 422):
-                raise RuntimeError(f"HTTP {exc.code} {path}: {body}") from exc
-            last = RuntimeError(f"HTTP {exc.code} {path}: {body}")
-        except (URLError, TimeoutError, OSError) as exc:
-            last = exc
-        time.sleep(5 * (attempt + 1))
-    raise RuntimeError(f"api failed {path}: {last}")
+            with urllib.request.urlopen(request, timeout=30) as response:
+                raw = response.read().decode("utf-8")
+            return json.loads(raw) if raw.strip() else {}
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            last_error = exc
+            log(f"api {method} {path} attempt {attempt + 1} failed: {exc}")
+            if attempt < 2:
+                time.sleep(2 * (attempt + 1))
+    raise RuntimeError(f"api {method} {path} failed after retries: {last_error}")
 
 
-def spot_price(symbol: str) -> float | None:
-    """External spot from Coinbase, falling back to Kraken."""
-    try:
-        doc = http_json(f"https://api.coinbase.com/v2/prices/{symbol}/spot", timeout=12)
-        price = float(doc["data"]["amount"])
-        if price > 0:
+def read_equity():
+    account = api_request("GET", "/v1/account")
+    if isinstance(account, dict):
+        nested = account.get("account") or account.get("data") or account
+        if isinstance(nested, dict):
+            for field in ("equity", "total_equity", "balance"):
+                value = nested.get(field)
+                if value is not None:
+                    return float(value)
+    raise RuntimeError(f"no equity field in account response: {account!r}")
+
+
+def read_positions():
+    """Return {symbol: qty} for open positions, tolerating field names."""
+    raw = api_request("GET", "/v1/positions")
+    rows = raw
+    if isinstance(raw, dict):
+        rows = raw.get("positions") or raw.get("data") or []
+    positions = {}
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        symbol = row.get("symbol") or row.get("asset") or ""
+        qty = row.get("qty", row.get("quantity", row.get("amount", 0)))
+        try:
+            qty = float(qty)
+        except (TypeError, ValueError):
+            continue
+        if symbol and qty != 0:
+            positions[str(symbol)] = qty
+    return positions
+
+
+_price_cache = {}
+
+
+def fetch_price(symbol):
+    """Spot price with short retries; fall back to a recent cached value.
+
+    A single flaky price request should not blind the bot for a whole
+    tick, but a stale price must never drive a trade for long, so the
+    cache is only trusted for ten minutes.
+    """
+    url = f"https://api.coinbase.com/v2/prices/{symbol}/spot"
+    last_error = None
+    for attempt in range(3):
+        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                payload = json.loads(response.read().decode("utf-8"))
+            price = float(payload["data"]["amount"])
+            _price_cache[symbol] = (time.time(), price)
             return price
-    except Exception as exc:
-        log(f"coinbase price {symbol} failed: {exc}")
-    pair = {"BTC-USD": "XBTUSD", "ETH-USD": "ETHUSD", "SOL-USD": "SOLUSD"}[symbol]
-    try:
-        doc = http_json(f"https://api.kraken.com/0/public/Ticker?pair={pair}", timeout=12)
-        result = doc.get("result") or {}
-        for val in result.values():
-            price = float(val["c"][0])
-            if price > 0:
-                return price
-    except Exception as exc:
-        log(f"kraken price {symbol} failed: {exc}")
-    return None
-
-
-def momentum(symbol: str) -> float:
-    """Short-vs-long candle drift from Coinbase Exchange; 0 if unavailable."""
-    try:
-        req = Request(
-            f"https://api.exchange.coinbase.com/products/{symbol}/candles?granularity=900",
-            headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"})
-        with urlopen(req, timeout=12) as resp:
-            candles = json.loads(resp.read().decode())
-        closes = [float(c[4]) for c in reversed(candles[:24])]
-        if len(closes) < 16:
-            return 0.0
-        fast = sum(closes[-4:]) / 4.0
-        slow = sum(closes[-16:]) / 16.0
-        return (fast - slow) / slow if slow > 0 else 0.0
-    except Exception as exc:
-        log(f"momentum {symbol} failed: {exc}")
-        return 0.0
-
-
-class Bot:
-    def __init__(self) -> None:
-        self.key = os.environ["CT_API_KEY"].strip()
-        self.commit8 = os.environ["RACE_COMMIT8"].strip().lower()
-        self.state_path = Path(os.environ.get(
-            "BOT_STATE_FILE", "predicted-crypto-race-02-bot-state.json"))
-        self.state = {"seq": 0, "peak_equity": 0.0, "start_equity": 0.0,
-                      "halted": False, "orders": 0}
-        if self.state_path.exists():
-            try:
-                self.state.update(json.loads(self.state_path.read_text()))
-            except Exception as exc:
-                log(f"state load failed, starting fresh: {exc}")
-
-    def save(self) -> None:
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state, indent=2))
-        tmp.replace(self.state_path)
-
-    def place(self, symbol: str, side: str, notional: float | None = None,
-              qty: float | None = None) -> bool:
-        self.state["seq"] += 1
-        client_id = f"mf1.{self.commit8}.{self.state['seq']}"
-        order: dict = {"client_order_id": client_id, "symbol": symbol,
-                       "asset_class": "crypto", "side": side, "type": "market",
-                       "time_in_force": "gtc"}
-        if notional is not None:
-            order["notional"] = f"{notional:.2f}"
-        else:
-            order["qty"] = f"{qty:.8f}"
-        self.save()  # counter persisted before sending: restart-safe, no reuse
-        try:
-            accepted = api(self.key, "/v1/orders", payload=order)
         except Exception as exc:
-            log(f"order {client_id} {side} {symbol} FAILED: {exc}")
-            return False
-        self.state["orders"] += 1
-        self.save()
-        info = accepted.get("order") or {}
-        log(f"order {client_id} {side} {symbol} notional={notional} qty={qty} "
-            f"status={info.get('status')}")
-        return True
+            last_error = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    cached = _price_cache.get(symbol)
+    if cached and time.time() - cached[0] < 600:
+        log(f"using cached price for {symbol} after fetch failure: {last_error}")
+        return cached[1]
+    raise RuntimeError(f"price fetch failed for {symbol}: {last_error}")
 
-    def positions(self) -> dict[str, dict]:
-        doc = api(self.key, "/v1/positions")
-        out = {}
-        for item in doc.get("items", []):
-            out[str(item.get("symbol"))] = item
-        return out
 
-    def flatten(self, positions: dict[str, dict], reason: str) -> None:
-        for symbol in SYMBOLS:
-            qty = float((positions.get(symbol) or {}).get("qty") or 0.0)
+def momentum(history, now, price):
+    """Price change versus the sample closest to one hour ago."""
+    target = now - MOMENTUM_WINDOW
+    best = None
+    for stamp, old_price in history:
+        if best is None or abs(stamp - target) < abs(best[0] - target):
+            best = (stamp, old_price)
+    if best is None or now - best[0] < MOMENTUM_WINDOW // 2:
+        return 0.0
+    return price / best[1] - 1.0
+
+
+def format_qty(qty):
+    text = f"{qty:.8f}".rstrip("0").rstrip(".")
+    return text if text else "0"
+
+
+def place_order(state, symbol, side, qty):
+    state["seq"] = int(state.get("seq", 0)) + 1
+    client_order_id = f"mf1.{RACE_COMMIT8}.{state['seq']}"
+    save_state(state)
+    payload = {
+        "symbol": symbol,
+        "asset_class": "crypto",
+        "side": side,
+        "type": "market",
+        "qty": format_qty(qty),
+        "time_in_force": "gtc",
+        "client_order_id": client_order_id,
+    }
+    result = api_request("POST", "/v1/orders", payload)
+    state["orders"] = int(state.get("orders", 0)) + 1
+    save_state(state)
+    log(f"order {client_order_id} {side} {payload['qty']} {symbol} -> {result!r}")
+    return result
+
+
+def tick(state, histories):
+    equity = read_equity()
+    if state.get("start_equity") is None:
+        state["start_equity"] = equity
+    peak = state.get("peak_equity")
+    state["peak_equity"] = equity if peak is None else max(float(peak), equity)
+    if equity < state["peak_equity"] * (1.0 - DRAWDOWN_LIMIT):
+        if not state.get("halted"):
+            log(f"drawdown guard tripped at equity={equity:.2f}")
+        state["halted"] = True
+    positions = read_positions()
+    flattening = datetime.now(timezone.utc) >= FLATTEN_AT
+    now = time.time()
+    for symbol in SYMBOLS:
+        try:
+            price = fetch_price(symbol)
+        except Exception as exc:
+            log(f"price fetch failed for {symbol}: {exc}")
+            continue
+        history = histories[symbol]
+        move = momentum(history, now, price)
+        history.append((now, price))
+        held = positions.get(symbol, 0.0)
+        log(f"{symbol} price={price:.2f} momentum={move:+.4%} held={held}")
+        if flattening:
+            if held > 0:
+                place_order(state, symbol, "sell", held)
+            continue
+        if held > 0 and move < 0:
+            place_order(state, symbol, "sell", held)
+        elif held == 0 and move > 0 and not state.get("halted"):
+            qty = equity * ORDER_FRACTION / price
             if qty > 0:
-                log(f"flatten {symbol} qty={qty} ({reason})")
-                self.place(symbol, "sell", qty=qty)
+                place_order(state, symbol, "buy", qty)
+    save_state(state)
+    log(
+        f"tick equity={equity:.2f} peak={state['peak_equity']:.2f} "
+        f"halted={bool(state.get('halted'))} orders={state.get('orders', 0)}"
+    )
 
-    def tick(self) -> None:
-        now = datetime.now(timezone.utc)
-        account = api(self.key, "/v1/account")
-        equity = float(account.get("equity") or 0.0)
-        if equity <= 0:
-            raise RuntimeError("equity unavailable")
-        if not self.state["start_equity"]:
-            self.state["start_equity"] = equity
-        self.state["peak_equity"] = max(self.state["peak_equity"], equity)
-        positions = self.positions()
-        log(f"tick equity={equity:.2f} peak={self.state['peak_equity']:.2f} "
-            f"halted={self.state['halted']} orders={self.state['orders']}")
-        self.save()
 
-        if now >= RACE_END:
-            log("race window over; idling")
-            return
-        drawdown = equity / self.state["peak_equity"] - 1.0
-        if drawdown <= -DD_HALT and not self.state["halted"]:
-            self.state["halted"] = True
-            self.save()
-            log(f"drawdown {drawdown:.4%} hit halt; flattening")
-            self.flatten(positions, "drawdown halt")
-            return
-        if now >= FLATTEN_AT:
-            # Unconditional: endpoint variance near the deadline reading
-            # can only hurt a gamma=10 score, whatever the current P&L.
-            self.flatten(positions, "late-window unconditional flatten")
-            self.state["halted"] = True
-            self.save()
-            return
-        if self.state["halted"]:
-            return
-
-        prices = {s: spot_price(s) for s in SYMBOLS}
-        held_value = 0.0
-        for symbol in SYMBOLS:
-            pos = positions.get(symbol) or {}
-            qty = float(pos.get("qty") or 0.0)
-            price = prices.get(symbol)
-            if qty > 0 and price:
-                held_value += qty * price
-                avg = float(pos.get("avg_entry_price") or pos.get("average_price") or 0.0)
-                if avg > 0:
-                    pnl = price / avg - 1.0
-                    if pnl <= POS_STOP:
-                        log(f"stop {symbol} pnl={pnl:.2%}")
-                        self.place(symbol, "sell", qty=qty)
-                        held_value -= qty * price
-                        continue
-                    if pnl >= POS_TAKE:
-                        log(f"take-profit trim {symbol} pnl={pnl:.2%}")
-                        self.place(symbol, "sell", qty=qty / 2.0)
-                        held_value -= qty * price / 2.0
-
-        for symbol in SYMBOLS:
-            price = prices.get(symbol)
-            if not price:
-                continue
-            pos = positions.get(symbol) or {}
-            qty = float(pos.get("qty") or 0.0)
-            current = qty * price
-            drift = momentum(symbol)
-            # Momentum gate: full small size in an uptrend, half when flat,
-            # nothing new in a clear downtrend. Never concentrated.
-            if drift > 0.0015:
-                target = equity * MAX_POS_FRAC
-            elif drift > -0.0015:
-                target = equity * MAX_POS_FRAC * 0.55
-            else:
-                target = 0.0
-            delta = target - current
-            if delta >= MIN_TRADE_USD:
-                room = equity * MAX_TOTAL_FRAC - held_value
-                buy = min(delta, room)
-                if buy >= MIN_TRADE_USD:
-                    # Three tranches: smoother average entry and enough
-                    # genuine fills for the >=10 gate at the same exposure.
-                    # Retries resend the identical payload, and the venue
-                    # deduplicates on client_order_id, so a timeout retry
-                    # cannot double-fill.
-                    for frac in (0.5, 0.3, 0.2):
-                        tranche = buy * frac
-                        if tranche >= 60.0 and self.place(symbol, "buy", notional=tranche):
-                            held_value += tranche
-            elif delta <= -MIN_TRADE_USD and qty > 0:
-                sell_qty = min(qty, abs(delta) / price)
-                if self.place(symbol, "sell", qty=sell_qty):
-                    held_value -= sell_qty * price
-
-    def run(self) -> int:
-        poll = max(60, int(os.environ.get("POLL_INTERVAL_SEC", "240")))
-        log(f"Northstar Steady Crypto starting commit8={self.commit8} poll={poll}s")
-        while True:
+def main():
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    signal.signal(signal.SIGINT, _handle_sigterm)
+    state = load_state()
+    histories = {symbol: deque(maxlen=64) for symbol in SYMBOLS}
+    log(
+        f"bot starting handle={AGENT_HANDLE or '-'} commit={RACE_COMMIT8} "
+        f"seq={state.get('seq', 0)} orders={state.get('orders', 0)}"
+    )
+    while _running:
+        try:
+            tick(state, histories)
+        except Exception as exc:
+            log(f"tick failed, continuing: {exc!r}")
             try:
-                self.tick()
-            except Exception as exc:
-                log(f"tick error: {exc}")
-            time.sleep(poll)
+                save_state(state)
+            except OSError as save_exc:
+                log(f"state save failed: {save_exc}")
+        slept = 0
+        while _running and slept < TICK_SECONDS:
+            time.sleep(1)
+            slept += 1
+    log("bot stopped cleanly")
+    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(Bot().run())
+    sys.exit(main())

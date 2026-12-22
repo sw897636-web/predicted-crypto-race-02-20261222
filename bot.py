@@ -88,7 +88,7 @@ def save_state(state):
 def api_request(method, path, payload=None):
     """Call the predicted.gg API with bearer auth and two retries."""
     body = None
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
     if API_KEY:
         headers["Authorization"] = f"Bearer {API_KEY}"
     if payload is not None:
@@ -157,7 +157,9 @@ def fetch_price(symbol):
     url = f"https://api.coinbase.com/v2/prices/{symbol}/spot"
     last_error = None
     for attempt in range(3):
-        request = urllib.request.Request(url, headers={"Accept": "application/json"})
+        request = urllib.request.Request(
+            url, headers={"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
+        )
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 payload = json.loads(response.read().decode("utf-8"))
